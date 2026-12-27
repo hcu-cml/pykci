@@ -16,6 +16,7 @@ plugin, and the bounding boxes the R-tree works on.
 
 import hashlib
 import re
+import threading
 
 from pykci.geometry import bbox_of_pos_lists
 
@@ -23,6 +24,26 @@ from pykci.geometry import bbox_of_pos_lists
 def slug(s):
     """Lower-case ASCII id: everything but a-z, 0-9 and _ becomes _."""
     return re.sub(r"[^a-z0-9_]", "_", s.lower())
+
+
+_counted = threading.local()
+MANY_SIBLINGS = 64
+
+
+def _position(node) -> int:
+    """How many siblings with its tag stand before `node`. The elements of a long list are asked for
+    one after the other (the surfaces of a lake: 75,000), so the last one of such a list and its
+    position are kept, and the count stops there instead of at the first sibling."""
+    last = _counted.__dict__.get(node.tag, (None, 0))
+    count = 0
+    for sibling in node.itersiblings(node.tag, preceding=True):
+        count += 1
+        if sibling is last[0]:
+            count += last[1]
+            break
+    if count >= MANY_SIBLINGS:
+        _counted.__dict__[node.tag] = (node, count)
+    return count
 
 
 def element_id(el, kind: str, id_attrs) -> str:
@@ -37,8 +58,7 @@ def element_id(el, kind: str, id_attrs) -> str:
         parent = node.getparent()
         if parent is None:
             break
-        position = sum(1 for _ in node.itersiblings(node.tag, preceding=True))
-        steps.append(f"{node.tag.rsplit('}', 1)[-1]}[{position}]")
+        steps.append(f"{node.tag.rsplit('}', 1)[-1]}[{_position(node)}]")
         node = parent
         anchor = next((node.get(a) for a in id_attrs if node.get(a)), None)
     path = "/".join(reversed(steps))
