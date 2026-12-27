@@ -856,10 +856,12 @@ def main():
         ds = get_dataset(sess, args.dataset)
         crs = epsg_from_srs(ds["crs"])
         dataset_id, district_id = ds["id"], None
-        drow = sess.run("MATCH (d:Dataset {id:$id})-[:COVERS]->(dist:District) RETURN dist.id AS id",
-                        id=dataset_id).single()
-        if drow:
-            district_id = drow["id"]
+        # only a Dataset of one District says where its OSM features are; with several, a feature
+        # is LOCATED_IN none of them rather than in the first
+        districts = sess.run("MATCH (d:Dataset {id:$id})-[:COVERS]->(dist:District) RETURN DISTINCT dist.id AS id",
+                             id=dataset_id).value()
+        if len(districts) == 1:
+            district_id = districts[0]
         minx, miny, maxx, maxy, recomputed = resolve_extent(sess, ds)
         if recomputed:
             print("  NOTE: stored Dataset bbox was degenerate; using the true feature extent.")

@@ -150,3 +150,39 @@ def test_element_id_does_not_depend_on_what_comes_after_or_on_other_anchors():
                  .replace(b"<s><p/><p/></s>", b"<s><p/><p/><p/></s>"))
     assert set(base[:4]) <= set(longer)
     assert element_id(etree.fromstring(_DOC).find(".//b[2]/s/p"), "poly", (GML,)).startswith("poly_B2_")
+
+
+def test_the_position_in_a_long_list_is_the_number_of_elements_before():
+    """The count stops at the element asked for last (see _position): in any order, with other lists in
+    between, it is what counting from the first sibling gives."""
+    import random
+
+    from lxml import etree
+
+    from pykci import graphdb
+
+    def by_hand(node):
+        return [s.tag for s in node.getparent()[:node.getparent().index(node)]].count(node.tag)
+
+    doc = etree.fromstring("<m>" + "".join(
+        "<b>" + "".join("<s><p/><!-- c --></s>" + ("<t/>" if i % 3 else "") for i in range(n)) + "</b>"
+        for n in (300, 5, 200)) + "</m>")
+    nodes = [e for e in doc.iter("s", "t", "p")]
+    in_order = [graphdb._position(n) for n in nodes]
+    assert in_order == [by_hand(n) for n in nodes] and max(in_order) == 299
+    random.Random(1).shuffle(nodes)
+    assert [graphdb._position(n) for n in nodes] == [by_hand(n) for n in nodes]
+
+
+def test_ids_of_a_long_list_take_no_quadratic_time():
+    """A lake of PLATEAU has tens of thousands of surfaces: counting every one from the first took minutes."""
+    import time
+
+    from lxml import etree
+
+    from pykci.graphdb import element_id
+
+    lake = etree.fromstring('<w xmlns:gml="http://www.opengis.net/gml" gml:id="W">' + "<s><p/></s>" * 40000 + "</w>")
+    start = time.perf_counter()
+    ids = [element_id(p, "poly", (GML,)) for p in lake.iter("p")]
+    assert len(set(ids)) == 40000 and time.perf_counter() - start < 10

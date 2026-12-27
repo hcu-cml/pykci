@@ -316,7 +316,7 @@ representation*, single-storage *where redundancy would be wrong*, and a confide
 (CityObject)        -[:ENRICHED_BY {…}]->          (OsmFeature)       # water / landuse / vegetation / bridge …
 (Building)          -[:HAS_POI {distance_m}]->     (OsmFeature)       # point POI inside the footprint
 (OsmFeature)        -[:HAS_FOOTPRINT]->            (GeometryPolygon)  # reuse CityGML geometry chain
-(OsmFeature)        -[:LOCATED_IN]->               (District)
+(OsmFeature)        -[:LOCATED_IN]->               (District)          # only when the Dataset COVERS one District
 ```
 
 `OsmFeature` also carries the shared `Entity` label (so generic `Entity(id)` edge-lookups
@@ -535,7 +535,7 @@ Hamburg: `building:material`, `building:colour`, `official_name`, `website`. Lon
 5. **Write nodes** — `write_osm_nodes()`: batched `UNWIND…MERGE…SET n += row, n:Entity`,
    APOC dynamic label from the `$labels` side-map (no-APOC fallback), geometry chains
    (`HAS_FOOTPRINT`/`HAS_EXTERIOR_RING`/`HAS_INTERIOR_RING`/`HAS_LOD_SURFACE`), `PART_OF`
-   dataset, `LOCATED_IN` district.
+   dataset, `LOCATED_IN` its District while the Dataset covers only one.
 6. **Spatial index** — `ensure_spatial_layer('osm_features')` + `index_osm_spatial()`
    (`spatial.addNodes`). Separate layer from CityGML `features` (see §5).
 7. **Match** (per target type) — `fetch_pykci_footprints()` (R-tree bulk fetch, §6.1 note)
