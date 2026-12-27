@@ -1730,16 +1730,23 @@ def build_city_object_element(co_id, core, ms_list, surfaces, crs, srs_dim):
 
     # ── Geometry ──────────────────────────────────────────────────────────────
 
-    # Solids (solid_or_surface only) — one lod{N}Solid per stored solid; members
-    # re-emit xlink:href / inline / orientable
-    if geom_style == "solid_or_surface":
-        for solid in core.get("solids") or []:
-            lod_n  = str(solid.get("lod", "2"))
-            sol_el = _sub(_sub(feat_el, f"{NB}lod{lod_n}Solid"), f"{GML}Solid")
-            sol_el.set(f"{GML}id", solid["id"])
-            cs = _sub(_sub(sol_el, f"{GML}exterior"), f"{GML}CompositeSurface")
-            cs.set(f"{GML}id", solid.get("composite_surface_id") or _new_id())
-            _write_members(cs, solid.get("members", []))
+    # Solids: one lod{N}Solid (lod{N}Geometry of vegetation and furniture) per stored solid,
+    # those of a PlantCover together in its lod{N}MultiSolid; members re-emit xlink:href /
+    # inline / orientable
+    multi_solids = {}
+    for solid in core.get("solids") or []:
+        lod_n = str(solid.get("lod", "2"))
+        if feature_type == "PlantCover":
+            if lod_n not in multi_solids:
+                multi_solids[lod_n] = _sub(_sub(feat_el, f"{NB}lod{lod_n}MultiSolid"), f"{GML}MultiSolid")
+            holder = _sub(multi_solids[lod_n], f"{GML}solidMember")
+        else:
+            holder = _sub(feat_el, f"{NB}lod{lod_n}{'Geometry' if geom_style == 'geometry' else 'Solid'}")
+        sol_el = _sub(holder, f"{GML}Solid")
+        sol_el.set(f"{GML}id", solid["id"])
+        cs = _sub(_sub(sol_el, f"{GML}exterior"), f"{GML}CompositeSurface")
+        cs.set(f"{GML}id", solid.get("composite_surface_id") or _new_id())
+        _write_members(cs, solid.get("members", []))
 
     # MultiSurface / Geometry / ImplicitRepresentation
     for ms_entry in ms_list:
@@ -1778,7 +1785,7 @@ def build_city_object_element(co_id, core, ms_list, surfaces, crs, srs_dim):
                 pt_el  = _sub(ref_el, f"{GML}Point")
                 _sub(pt_el, f"{GML}pos", ref_str)
         else:
-            prop_tag = (f"{NB}lod{lod_n}Geometry" if geom_style == "geometry"
+            prop_tag = (f"{NB}lod{lod_n}Geometry" if geom_style == "geometry" and feature_type != "PlantCover"
                         else f"{NB}lod{lod_n}MultiSurface")
             _write_multisurface(feat_el, prop_tag, ms_props.get("id"),
                                 ms_entry["members"],

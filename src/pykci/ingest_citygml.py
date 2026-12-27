@@ -136,6 +136,7 @@ BATCH_SIZE = 1000
 #   "solid_or_surface" — tries lod*Solid then lod*MultiSurface
 #   "surface_only"     — only lod*MultiSurface (Transportation, LandUse)
 #   "geometry"         — lod*Geometry (Vegetation, CityFurniture, CityObjectGroup)
+#   "plant_cover"      : lod*MultiSolid or lod*MultiSurface (PlantCover has no lod*Geometry)
 #   "relief"           — special: ReliefFeature with nested components
 
 _TRAN_NS   = NS["tran"]
@@ -224,7 +225,7 @@ MODULE_REGISTRY: dict = {
     f"{{{_TRAN_NS}}}Square":                ("Square",                "tran", _TRAN_ATTRS, [],          "surface_only",     ("0","1","2","3","4")),
     f"{{{_TRAN_NS}}}TransportationComplex": ("TransportationComplex", "tran", _TRAN_ATTRS, [],          "surface_only",     ("0","1","2","3","4")),
     f"{{{_VEG_NS}}}SolitaryVegetationObject": ("SolitaryVegetationObject", "veg", _VEG_ATTRS, [],      "geometry",         ("1","2","3","4")),
-    f"{{{_VEG_NS}}}PlantCover":             ("PlantCover",            "veg",  _VEG_ATTRS,  [],          "geometry",         ("1","2","3","4")),
+    f"{{{_VEG_NS}}}PlantCover":             ("PlantCover",            "veg",  _VEG_ATTRS,  [],          "plant_cover",      ("1","2","3","4")),
     f"{{{_WTR_NS}}}WaterBody":              ("WaterBody",             "wtr",  _WTR_ATTRS,  _WTR_BSURF,  "solid_or_surface", ("0","1","2","3","4")),
     f"{{{_LUSE_NS}}}LandUse":              ("LandUse",               "luse", _LUSE_ATTRS, [],          "surface_only",     ("0","1","2","3","4")),
     f"{{{_FRN_NS}}}CityFurniture":         ("CityFurniture",         "frn",  _FRN_ATTRS,  [],          "geometry",         ("1","2","3","4")),
@@ -397,6 +398,22 @@ def _run_retry(sess, query, retries=5, **params):
         except _TE:
             time.sleep(0.2 * (attempt + 1))
     return sess.run(query, **params).consume()
+
+
+def _provenance(source_type, method, method_version):
+    """The provenance properties the CLI options ask for ({} without them)."""
+    return {k: v for k, v in (("source_type", source_type), ("method", method),
+                              ("method_version", method_version)) if v}
+
+
+def _set_provenance(sess, sources, prov):
+    """Write `prov` on the features, sub-features, surfaces and openings of the files `sources`,
+    as the 3.0 codec does; geometry nodes carry only `source`. There is no index on the `source`
+    of an Entity, so every call reads all of them: a tiled ingest calls it once for all its files."""
+    sess.run("MATCH (n:Entity) WHERE n.source IN $sources AND NOT (n:GeometryPolygon OR n:GeometryRing "
+             "OR n:GeometryLineString OR n:GeometryMultiSurface OR n:GeometrySolid OR n:GeometryCompositeSurface) "
+             "CALL (n) { SET n += $prov } IN TRANSACTIONS OF 20000 ROWS",
+             sources=sources, prov=prov).consume()
 
 
 class _Reprojector(Reprojector):
@@ -2224,6 +2241,19 @@ def _collect_building(b_el, source, batch, seen_functions, seen_roof_types):
 # Generic city object collectors (all non-building modules)
 # ---------------------------------------------------------------------------
 
+def _collect_feature_solid(solid_el, solid_id, lod, feature_id, source, batch):
+    """One gml:Solid of a feature: its node, and the surface members of its outer shell."""
+    cs_el = solid_el.find("gml:exterior/gml:CompositeSurface", NS)
+    batch["solids"].append({
+        "id": solid_id, "lod": lod, "source": source,
+        "composite_surface_id": (cs_el.get(GML_ID) if cs_el is not None else "") or "",
+    })
+    batch["co_solid_rels"].append({"src": feature_id, "tgt": solid_id})
+    if cs_el is not None:
+        for sm_order, sm_el in enumerate(cs_el.findall("gml:surfaceMember", NS)):
+            _record_member(sm_el, solid_id, sm_order, source, batch, "surface_member_rels")
+
+
 def _collect_lod_solid_generic(el, feature_id, ns_prefix, source, batch, lod_range):
     """Collect ALL lod*Solid geometries for any module (a feature may carry one
     solid per LOD simultaneously). Returns the first lod string or None."""
@@ -2232,21 +2262,24 @@ def _collect_lod_solid_generic(el, feature_id, ns_prefix, source, batch, lod_ran
         solid_el = el.find(f"{ns_prefix}:lod{lod}Solid/gml:Solid", NS)
         if solid_el is None:
             continue
-        solid_id     = solid_el.get(GML_ID) or f"solid_{feature_id}_lod{lod}"
-        cs_el        = solid_el.find("gml:exterior/gml:CompositeSurface", NS)
-        composite_id = cs_el.get(GML_ID) if cs_el is not None else ""
-        batch["solids"].append({
-            "id": solid_id, "lod": lod,
-            "composite_surface_id": composite_id or "", "source": source,
-        })
-        batch["co_solid_rels"].append({"src": feature_id, "tgt": solid_id})
-        if cs_el is not None:
-            for sm_order, sm_el in enumerate(cs_el.findall("gml:surfaceMember", NS)):
-                _record_member(sm_el, solid_id, sm_order, source, batch,
-                               "surface_member_rels")
+        _collect_feature_solid(solid_el, solid_el.get(GML_ID) or f"solid_{feature_id}_lod{lod}",
+                               lod, feature_id, source, batch)
         if first_lod is None:
             first_lod = lod
     return first_lod
+
+
+def _collect_plant_cover_geometry(el, feature_id, source, batch, lod_range):
+    """veg:lod*MultiSolid or veg:lod*MultiSurface of a PlantCover: its lowest LoD, as for the
+    other modules. Returns that lod string or None."""
+    for lod in lod_range:
+        solids = el.findall(f"veg:lod{lod}MultiSolid/gml:MultiSolid/gml:solidMember/gml:Solid", NS)
+        for order, solid_el in enumerate(solids):
+            _collect_feature_solid(solid_el, solid_el.get(GML_ID) or f"solid_{feature_id}_lod{lod}_{order}",
+                                   lod, feature_id, source, batch)
+        if solids or _collect_lod_multi_surface_generic(el, feature_id, "veg", source, batch, (lod,)):
+            return lod
+    return None
 
 
 def _collect_lod_multi_surface_generic(el, feature_id, ns_prefix, source, batch, lod_range):
@@ -2277,18 +2310,8 @@ def _collect_lod_geometry_generic(el, feature_id, ns_prefix, source, batch, lod_
         # Try Solid first
         solid_el = geom_parent.find("gml:Solid", NS)
         if solid_el is not None:
-            solid_id     = solid_el.get(GML_ID) or f"solid_{feature_id}_lod{lod}"
-            cs_el        = solid_el.find("gml:exterior/gml:CompositeSurface", NS)
-            composite_id = cs_el.get(GML_ID) if cs_el is not None else ""
-            batch["solids"].append({
-                "id": solid_id, "lod": lod,
-                "composite_surface_id": composite_id or "", "source": source,
-            })
-            batch["co_solid_rels"].append({"src": feature_id, "tgt": solid_id})
-            if cs_el is not None:
-                for sm_order, sm_el in enumerate(cs_el.findall("gml:surfaceMember", NS)):
-                    _record_member(sm_el, solid_id, sm_order, source, batch,
-                                   "surface_member_rels")
+            _collect_feature_solid(solid_el, solid_el.get(GML_ID) or f"solid_{feature_id}_lod{lod}",
+                                   lod, feature_id, source, batch)
             return lod
         # Try MultiSurface
         ms_el = geom_parent.find("gml:MultiSurface", NS)
@@ -2708,6 +2731,21 @@ def _collect_tran_areas_v2(el, feature_id, source, batch):
             n += 1
 
 
+def _place_at_ade_point(el, props):
+    """The place of a feature without a geometry of CityGML's own: the point an ADE gives it (lod0Geometry of
+    PLATEAU's uro:DmGeometricAttribute, a tree taken over from the topographic map). The point stays in ade_xml;
+    here it becomes the bbox, so that the feature can be found on the map."""
+    pos_el = el.find(".//{*}lod0Geometry/gml:Point/gml:pos", NS)
+    if pos_el is None or not pos_el.text or props.get("bbox_min_x") is not None:
+        return
+    x, y, z = _parse_corner(pos_el.text)
+    props.update({
+        "bbox_min_x": x, "bbox_min_y": y, "bbox_min_z": z,
+        "bbox_max_x": x, "bbox_max_y": y, "bbox_max_z": z,
+        "center_x":   x, "center_y":   y,
+    })
+
+
 def _collect_city_object(el, feature_type, ns_prefix, scalar_attrs,
                          boundary_surface_types, geom_style, lod_range,
                          source, batch):
@@ -2807,9 +2845,13 @@ def _collect_city_object(el, feature_type, ns_prefix, scalar_attrs,
     elif geom_style == "surface_only":
         _collect_lod_multi_surface_generic(el, feature_id, ns_prefix, source, batch, lod_range)
     elif geom_style == "geometry":
-        found = _collect_lod_geometry_generic(el, feature_id, ns_prefix, source, batch, lod_range)
+        found = (_collect_lod_geometry_generic(el, feature_id, ns_prefix, source, batch, lod_range)
+                 or _collect_implicit_geometry(el, feature_id, ns_prefix, source, batch, lod_range))
         if not found:
-            _collect_implicit_geometry(el, feature_id, ns_prefix, source, batch, lod_range)
+            _place_at_ade_point(el, props)
+    elif geom_style == "plant_cover":
+        if not _collect_plant_cover_geometry(el, feature_id, source, batch, lod_range):
+            _place_at_ade_point(el, props)
     elif geom_style == "relief":
         _collect_relief_geometry(el, feature_id, source, batch)
 
@@ -2861,6 +2903,18 @@ def _create_indexes(sess):
         ("GeometryMultiSurface",  "id"),
         ("GeometryLineString",    "id"),
         ("TerrainIntersection",   "id"),
+        # every other label the ingest MERGEs by id: without the index each row scans the label
+        # (Tokyo: hundreds of thousands of installations)
+        ("BuildingInstallation",     "id"),
+        ("Opening",                  "id"),
+        ("Room",                     "id"),
+        ("BuildingFurniture",        "id"),
+        ("NestedFeature",            "id"),
+        ("GeometryCompositeSurface", "id"),
+        ("GeometryPrototype",        "id"),
+        ("Appearance",               "id"),
+        ("City",                     "id"),
+        ("District",                 "id"),
         ("BuildingFunction",      "id"),
         ("RoofType",              "id"),
         ("Dataset",               "id"),
@@ -3398,14 +3452,11 @@ def ingest(gml_path: Path, driver, num_writers: int = 3, nearby_edges: bool = Tr
         # final pass after all tiles.
         # Opt-in provenance / own R-tree layer (only when the CLI options are given;
         # without them this block is a no-op and the 2.0 graph is unchanged).
-        if source_type or method or method_version:
-            prov = {k: v for k, v in (("source_type", source_type), ("method", method),
-                                      ("method_version", method_version)) if v}
-            # features, sub-features, surfaces and openings, as in the 3.0 codec; geometry
-            # nodes carry only `source`
-            _run_retry(sess, "MATCH (n:Entity) WHERE n.source = $src AND NOT (n:GeometryPolygon "
-                             "OR n:GeometryMultiSurface OR n:GeometrySolid OR "
-                             "n:GeometryCompositeSurface) SET n += $prov", src=source, prov=prov)
+        prov = _provenance(source_type, method, method_version)
+        if prov:
+            # a tiled ingest does the nodes once, after its last file (main())
+            if not skip_spatial_index:
+                _set_provenance(sess, [source], prov)
             _run_retry(sess, "MATCH (d:Dataset {id: $id}) SET d += $prov", id=dataset_id, prov=prov)
         if rtree_layer and rtree_layer != "features":
             _run_retry(sess, "MATCH (n) WHERE (n:Building OR n:CityObject) AND n.source = $src "
@@ -6445,6 +6496,12 @@ if __name__ == "__main__":
         # vocabulary hubs + edges from the Building scalars (race-free: no hub
         # is ever touched by the parallel writers).
         with driver.session(database="neo4j") as sess:
+            prov = _provenance(args.source_type, args.method, args.method_version)
+            if prov:
+                print("Setting the provenance of the features (final pass) …")
+                # the 3.0 codec wrote it with the nodes
+                _set_provenance(sess, sorted({f.name for f in candidates
+                                              if detect_citygml_version(f) != "3.0"}), prov)
             print("Populating spatial R-tree index on bounding boxes (final pass) …")
             progress("ingest.spatial_index", message="building spatial R-tree (final pass)")
             if ensure_spatial_layer(sess, args.rtree_layer or "features", report=True):
