@@ -46,7 +46,8 @@ def _third_party_imports(module: str, tmp_path) -> set[str]:
             "if not n.startswith('_') and n not in ('pykci', 'cython_runtime'))))")
     result = run([sys.executable, "-c", code], cwd=tmp_path)
     assert result.returncode == 0, result.stderr[-600:]
-    return {DISTRIBUTION.get(name, name).lower() for name in result.stdout.split()}
+    # the Neo4j driver imports typing_extensions only where it is installed, and runs without it
+    return {DISTRIBUTION.get(name, name).lower() for name in result.stdout.split()} - {"typing_extensions"}
 
 
 @pytest.mark.parametrize("name", ["Dockerfile.ingest", "Dockerfile.query"])

@@ -8,4 +8,4 @@ Importing the package imports nothing else: each module pulls in only what it ne
 consumer that reads provenance rules does not load the CityGML codec.
 """
 
-__version__ = "0.2.0"
+__version__ = "1.1.0"
