@@ -370,6 +370,20 @@ def test_second_run_changes_nothing(fuse, neo4j_driver):
     assert database.census(neo4j_driver) == first and _building(neo4j_driver) == building
 
 
+def test_the_district_is_only_known_when_the_dataset_has_one(fuse, neo4j_driver):
+    located = "MATCH (o:OsmFeature)-[:LOCATED_IN]->(d:District) RETURN d.id AS id, count(o) AS n"
+    fuse()
+    assert _rows(neo4j_driver, located) == [{"id": DATASET, "n": len(FEATURES)}]
+    neo4j_driver.execute_query("MATCH (d:Dataset) CREATE (d)-[:COVERS]->(:District {id: 'another'})")
+    try:
+        fuse(again=True)
+        assert _rows(neo4j_driver, located) == []
+    finally:
+        neo4j_driver.execute_query("MATCH (d:District {id: 'another'}) DETACH DELETE d")
+    fuse(again=True)
+    assert _rows(neo4j_driver, located) == [{"id": DATASET, "n": len(FEATURES)}]
+
+
 @pytest.mark.slow
 def test_overlap_threshold_decides_which_buildings_match(fuse, neo4j_driver, house):
     # 0.05: the garage (ratio 0.083) matches too; two OSM buildings on one footprint are n:1
